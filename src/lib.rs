@@ -1,8 +1,6 @@
-//! session-postmortem — autobuilder-scaffolded library.
-//!
-//! Generated stub. The edit-agent replaces this body across iterations.
-//!
-//! When `target_kind == cli`, this file is overwritten or removed by the
-//! scaffold step. When `target_kind == lib`, this is the primary surface.
+//! session-postmortem — joins per-session forensic signals across memlog,
+//! provfs, recall, and ctrace into one brief.
 
 #![cfg_attr(not(test), forbid(unsafe_code))]
+
+pub mod resolve;
