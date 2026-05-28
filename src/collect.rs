@@ -1,21 +1,33 @@
 //! Assembling a [`Brief`] from the on-disk signals.
 //!
-//! iter-2 reads the memlog signal directly from
-//! `<memlog_dir>/<session-id>/snap-*.json` and derives the session's time
-//! span and exit disposition from that directory. The shell-out signals
-//! (provfs via `provq`, recall via `recall`, ctrace) are not yet wired: when
-//! requested they render `(no data)`; when dropped via `--include`/`--exclude`
-//! they are omitted. Wiring those subprocesses (and their fixture stubs) is
-//! iter-3.
+//! iter-3 wires all four signals:
+//!   * memlog — read directly from `<memlog_dir>/<id>/snap-*.json`;
+//!   * provfs — shell out to `provq scan <root> --session <id> --format paths`,
+//!     grouped by parent directory;
+//!   * recall — shell out to `recall list --session <id> --format json`;
+//!   * ctrace — read `*.ndjson` session logs under the ctrace dir, counting
+//!     execve events by program and connect events by host.
 //!
-//! Collection is best-effort: a missing memlog directory, an unreadable file,
-//! or a malformed snapshot is skipped rather than fatal, so a session with
-//! partial evidence still produces a brief.
+//! Every signal is best-effort: a missing memlog directory, an unreadable
+//! file, a subprocess that fails or is absent, or a malformed line is skipped
+//! rather than fatal, so a session with partial evidence still produces a
+//! brief. A requested-but-empty signal renders `(no data)`; a signal dropped
+//! via `--include`/`--exclude` is omitted.
+//!
+//! The binary paths and ctrace directory are overridable via the environment
+//! (`SESSION_POSTMORTEM_PROVQ_BIN`, `SESSION_POSTMORTEM_RECALL_BIN`,
+//! `SESSION_POSTMORTEM_CTRACE_DIR`) so tests can point them at fixture stubs.
 
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
-use crate::join::{Brief, Exit, Section, Signal, Snapshot};
+use crate::join::{Brief, ExecCount, Exit, FileGroup, HostCount, Memory, Section, Signal, Snapshot};
+
+/// How many groups/rows each shell-out signal renders at most.
+const TOP_N: usize = 10;
 
 /// Inputs to [`collect`].
 #[derive(Debug, Clone)]
@@ -26,9 +38,42 @@ pub struct CollectOptions {
     pub include: Vec<String>,
     /// Signals to exclude; takes precedence over `include`.
     pub exclude: Vec<String>,
+    /// `provq` binary for the provfs signal; falls back to `provq` on `PATH`.
+    pub provq_bin: Option<PathBuf>,
+    /// `recall` binary for the recall signal; falls back to `recall` on `PATH`.
+    pub recall_bin: Option<PathBuf>,
+    /// Directory of ctrace `*.ndjson` logs; falls back to
+    /// `~/.cache/ctrace/sessions`.
+    pub ctrace_dir: Option<PathBuf>,
+    /// Filesystem root passed to `provq scan <root>`; defaults to `$HOME`.
+    pub scan_root: PathBuf,
 }
 
 impl CollectOptions {
+    /// Build options from the process environment, layering a CLI ctrace-dir
+    /// override on top of `SESSION_POSTMORTEM_CTRACE_DIR`.
+    ///
+    /// `memlog_dir`, `include`, and `exclude` are resolved by the caller (they
+    /// already fold in their own CLI flags) and passed through unchanged.
+    #[must_use]
+    pub fn from_env(
+        memlog_dir: PathBuf,
+        include: Vec<String>,
+        exclude: Vec<String>,
+        ctrace_dir_cli: Option<PathBuf>,
+    ) -> Self {
+        let scan_root = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
+        Self {
+            memlog_dir,
+            include,
+            exclude,
+            provq_bin: env_path("SESSION_POSTMORTEM_PROVQ_BIN"),
+            recall_bin: env_path("SESSION_POSTMORTEM_RECALL_BIN"),
+            ctrace_dir: ctrace_dir_cli.or_else(|| env_path("SESSION_POSTMORTEM_CTRACE_DIR")),
+            scan_root,
+        }
+    }
+
     /// Whether `signal` should be rendered given the include/exclude filters.
     #[must_use]
     fn includes(&self, signal: Signal) -> bool {
@@ -38,6 +83,11 @@ impl CollectOptions {
         let in_exclude = self.exclude.iter().any(|s| s.eq_ignore_ascii_case(name));
         in_include && !in_exclude
     }
+}
+
+/// Read a non-empty environment value as a path.
+fn env_path(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key).filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
 /// Build a [`Brief`] for `session_id` from the signals reachable on disk.
@@ -50,13 +100,23 @@ pub fn collect(session_id: &str, opts: &CollectOptions) -> Brief {
     let exit = read_exit(&session_dir);
 
     let snapshots_sec = present_or_absent(opts.includes(Signal::Memlog), snapshots);
-    // provfs / recall / ctrace are not yet wired (iter-3); included → Absent.
-    let files = empty_section(opts.includes(Signal::Provfs));
-    let memories = empty_section(opts.includes(Signal::Recall));
-    let execve = empty_section(opts.includes(Signal::Ctrace));
-    let connects = empty_section(opts.includes(Signal::Ctrace));
-    // Counters are not wired yet (iter-3 reads /proc/<pid>/agent_counters or a
-    // persisted memlog snapshot); requested-but-unavailable renders `(no data)`.
+    let files = if opts.includes(Signal::Provfs) {
+        collect_provfs(session_id, opts)
+    } else {
+        Section::Excluded
+    };
+    let memories = if opts.includes(Signal::Recall) {
+        collect_recall(session_id, opts)
+    } else {
+        Section::Excluded
+    };
+    let (execve, connects) = if opts.includes(Signal::Ctrace) {
+        collect_ctrace(session_id, opts)
+    } else {
+        (Section::Excluded, Section::Excluded)
+    };
+    // Counters are best-effort and gate on a live session pid or a persisted
+    // memlog snapshot (a memlog-witness deliverable); v0.1 renders `(no data)`.
     let counters = Section::Absent;
 
     Brief {
@@ -75,8 +135,7 @@ pub fn collect(session_id: &str, opts: &CollectOptions) -> Brief {
     }
 }
 
-/// `Present(data)` when included and non-empty, `Absent` when included-but-empty,
-/// `Excluded` when filtered out.
+/// `Present(data)` when included and non-empty, `Absent` when included-but-empty.
 fn present_or_absent(included: bool, data: Vec<Snapshot>) -> Section<Vec<Snapshot>> {
     if !included {
         Section::Excluded
@@ -87,13 +146,251 @@ fn present_or_absent(included: bool, data: Vec<Snapshot>) -> Section<Vec<Snapsho
     }
 }
 
-/// `Absent` when included, `Excluded` otherwise — for signals not yet wired.
-const fn empty_section<T>(included: bool) -> Section<T> {
-    if included {
+// ---- provfs (provq) ---------------------------------------------------------
+
+/// Shell out to `provq scan <root> --session <id> --format paths` and group the
+/// returned paths by parent directory.
+fn collect_provfs(id: &str, opts: &CollectOptions) -> Section<Vec<FileGroup>> {
+    let bin = opts.provq_bin.clone().unwrap_or_else(|| PathBuf::from("provq"));
+    let Some(text) = run_capture(
+        &bin,
+        &[
+            OsStr::new("scan"),
+            opts.scan_root.as_os_str(),
+            OsStr::new("--session"),
+            OsStr::new(id),
+            OsStr::new("--format"),
+            OsStr::new("paths"),
+        ],
+    ) else {
+        return Section::Absent;
+    };
+    let groups = group_paths(&text);
+    if groups.is_empty() {
         Section::Absent
     } else {
-        Section::Excluded
+        Section::Present(groups)
     }
+}
+
+/// Group newline-separated paths by parent directory, most-files-first.
+fn group_paths(text: &str) -> Vec<FileGroup> {
+    let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+    for line in text.lines() {
+        let path = line.trim();
+        if path.is_empty() {
+            continue;
+        }
+        let dir = Path::new(path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map_or_else(|| path.to_owned(), |d| format!("{}/", d.display()));
+        *counts.entry(dir).or_insert(0) += 1;
+    }
+    let mut groups: Vec<FileGroup> = counts
+        .into_iter()
+        .map(|(path, count)| FileGroup { count, path })
+        .collect();
+    groups.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.path.cmp(&b.path)));
+    groups.truncate(TOP_N);
+    groups
+}
+
+// ---- recall -----------------------------------------------------------------
+
+/// Shell out to `recall list --session <id> --format json` and parse memories.
+fn collect_recall(id: &str, opts: &CollectOptions) -> Section<Vec<Memory>> {
+    let bin = opts.recall_bin.clone().unwrap_or_else(|| PathBuf::from("recall"));
+    let Some(text) = run_capture(
+        &bin,
+        &[
+            OsStr::new("list"),
+            OsStr::new("--session"),
+            OsStr::new(id),
+            OsStr::new("--format"),
+            OsStr::new("json"),
+        ],
+    ) else {
+        return Section::Absent;
+    };
+    let memories = parse_memories(&text);
+    if memories.is_empty() {
+        Section::Absent
+    } else {
+        Section::Present(memories)
+    }
+}
+
+/// Parse `recall --format json` output, accepting either a bare array or an
+/// object wrapping the array under a common key.
+fn parse_memories(text: &str) -> Vec<Memory> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Vec::new();
+    };
+    let array = value.as_array().cloned().unwrap_or_else(|| {
+        ["memories", "results", "items", "data"]
+            .iter()
+            .find_map(|k| value.get(*k).and_then(|v| v.as_array()).cloned())
+            .unwrap_or_default()
+    });
+    array.iter().filter_map(memory_from_value).collect()
+}
+
+/// Extract a [`Memory`] from one recall record, defensively across field names.
+fn memory_from_value(value: &serde_json::Value) -> Option<Memory> {
+    let name = first_str(value, &["name", "slug", "id", "title"])?;
+    let kind = first_str(value, &["kind", "type", "memory_type"])
+        .unwrap_or_else(|| "memory".to_owned());
+    Some(Memory { name, kind })
+}
+
+// ---- ctrace -----------------------------------------------------------------
+
+/// Coarse classification of a ctrace event line.
+enum EventKind {
+    /// A process-exec event.
+    Execve,
+    /// An outbound-connect event.
+    Connect,
+    /// Anything else (ignored).
+    Other,
+}
+
+/// Read `*.ndjson` logs under the ctrace dir and tally execve + connect events
+/// for `id`. A file whose stem contains the session id contributes all of its
+/// lines; otherwise only lines carrying a matching session id are counted.
+fn collect_ctrace(
+    id: &str,
+    opts: &CollectOptions,
+) -> (Section<Vec<ExecCount>>, Section<Vec<HostCount>>) {
+    let dir = opts.ctrace_dir.clone().unwrap_or_else(default_ctrace_dir);
+    let Ok(read) = fs::read_dir(&dir) else {
+        return (Section::Absent, Section::Absent);
+    };
+    let mut execs: BTreeMap<String, u64> = BTreeMap::new();
+    let mut hosts: BTreeMap<String, u64> = BTreeMap::new();
+    for entry in read.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(OsStr::to_str) != Some("ndjson") {
+            continue;
+        }
+        let name_matches = path
+            .file_stem()
+            .and_then(OsStr::to_str)
+            .is_some_and(|stem| stem.contains(id));
+        let Ok(contents) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in contents.lines() {
+            let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            if !name_matches && !event_matches_session(&event, id) {
+                continue;
+            }
+            match event_kind(&event) {
+                EventKind::Execve => {
+                    if let Some(program) = exec_program(&event) {
+                        *execs.entry(program).or_insert(0) += 1;
+                    }
+                }
+                EventKind::Connect => {
+                    if let Some(host) = connect_host(&event) {
+                        *hosts.entry(host).or_insert(0) += 1;
+                    }
+                }
+                EventKind::Other => {}
+            }
+        }
+    }
+    (top_execs(execs), top_hosts(hosts))
+}
+
+/// Default ctrace session-log directory under `$HOME`.
+fn default_ctrace_dir() -> PathBuf {
+    let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
+    home.join(".cache").join("ctrace").join("sessions")
+}
+
+/// Whether an event line carries `id` in a session-id field.
+fn event_matches_session(event: &serde_json::Value, id: &str) -> bool {
+    first_str(event, &["session_id", "sid", "session"]).as_deref() == Some(id)
+}
+
+/// Classify an event by its `type`/`event`/`kind` field.
+fn event_kind(event: &serde_json::Value) -> EventKind {
+    let Some(tag) = first_str(event, &["type", "event", "kind"]) else {
+        return EventKind::Other;
+    };
+    let tag = tag.to_ascii_lowercase();
+    if tag.contains("exec") {
+        EventKind::Execve
+    } else if tag.contains("connect") {
+        EventKind::Connect
+    } else {
+        EventKind::Other
+    }
+}
+
+/// Program basename for an execve event.
+fn exec_program(event: &serde_json::Value) -> Option<String> {
+    if let Some(comm) = first_str(event, &["comm", "prog", "program"]) {
+        return Some(comm);
+    }
+    first_str(event, &["filename", "argv0", "exe", "path"]).map(|p| basename(&p))
+}
+
+/// Destination host for a connect event.
+fn connect_host(event: &serde_json::Value) -> Option<String> {
+    first_str(event, &["host", "daddr", "dest", "addr", "dst"])
+}
+
+/// Last path component of `s`, or `s` itself when it has none.
+fn basename(s: &str) -> String {
+    Path::new(s)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or(s)
+        .to_owned()
+}
+
+/// Sort an execve tally into a top-N section (count desc, then name asc).
+fn top_execs(map: BTreeMap<String, u64>) -> Section<Vec<ExecCount>> {
+    if map.is_empty() {
+        return Section::Absent;
+    }
+    let mut rows: Vec<ExecCount> = map
+        .into_iter()
+        .map(|(program, count)| ExecCount { program, count })
+        .collect();
+    rows.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.program.cmp(&b.program)));
+    rows.truncate(TOP_N);
+    Section::Present(rows)
+}
+
+/// Sort a connect tally into a top-N section (connects desc, then host asc).
+fn top_hosts(map: BTreeMap<String, u64>) -> Section<Vec<HostCount>> {
+    if map.is_empty() {
+        return Section::Absent;
+    }
+    let mut rows: Vec<HostCount> = map
+        .into_iter()
+        .map(|(host, connects)| HostCount { host, connects })
+        .collect();
+    rows.sort_by(|a, b| b.connects.cmp(&a.connects).then_with(|| a.host.cmp(&b.host)));
+    rows.truncate(TOP_N);
+    Section::Present(rows)
+}
+
+// ---- subprocess + memlog helpers --------------------------------------------
+
+/// Run `bin args...`, returning stdout as a string on a zero exit, else `None`.
+fn run_capture(bin: &Path, args: &[&OsStr]) -> Option<String> {
+    let output = Command::new(bin).args(args).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout).ok()
 }
 
 /// Read and parse `snap-*.json` from a session directory, sorted by filename.
@@ -181,12 +478,23 @@ fn first_str(value: &serde_json::Value, keys: &[&str]) -> Option<String> {
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
-    use super::{collect, CollectOptions};
+    use super::{collect, group_paths, parse_memories, CollectOptions};
     use crate::join::{Exit, Section};
     use std::fs;
+    use std::path::PathBuf;
 
-    const fn opts(dir: std::path::PathBuf) -> CollectOptions {
-        CollectOptions { memlog_dir: dir, include: Vec::new(), exclude: Vec::new() }
+    /// Options whose shell-out signals are deterministically unavailable, so a
+    /// unit test exercises only the memlog path.
+    fn opts(dir: PathBuf) -> CollectOptions {
+        CollectOptions {
+            memlog_dir: dir,
+            include: Vec::new(),
+            exclude: Vec::new(),
+            provq_bin: Some(PathBuf::from("/nonexistent/provq")),
+            recall_bin: Some(PathBuf::from("/nonexistent/recall")),
+            ctrace_dir: Some(PathBuf::from("/nonexistent/ctrace")),
+            scan_root: PathBuf::from("/"),
+        }
     }
 
     #[test]
@@ -216,15 +524,16 @@ mod tests {
         match &b.snapshots {
             Section::Present(v) => {
                 assert_eq!(v.len(), 2);
-                // sorted by filename: snap-00000 first
                 assert_eq!(v[0].id, "snap-00000");
                 assert_eq!(v[0].note, "first");
             }
             other => panic!("expected present snapshots, got {other:?}"),
         }
-        // unwired signals are absent (requested by default), not excluded
+        // shell-out signals point at nonexistent bins/dirs → requested but absent
         assert_eq!(b.files, Section::Absent);
+        assert_eq!(b.memories, Section::Absent);
         assert_eq!(b.execve, Section::Absent);
+        assert_eq!(b.connects, Section::Absent);
     }
 
     #[test]
@@ -256,7 +565,6 @@ mod tests {
         assert_eq!(b.execve, Section::Excluded);
         assert_eq!(b.connects, Section::Excluded);
         assert_eq!(b.snapshots, Section::Excluded);
-        // not excluded → absent
         assert_eq!(b.files, Section::Absent);
         assert_eq!(b.memories, Section::Absent);
     }
@@ -270,5 +578,34 @@ mod tests {
         assert_eq!(b.memories, Section::Absent); // included
         assert_eq!(b.files, Section::Excluded); // not in include set
         assert_eq!(b.snapshots, Section::Excluded);
+        assert_eq!(b.execve, Section::Excluded);
+    }
+
+    #[test]
+    fn group_paths_buckets_by_parent_dir() {
+        let text = "/a/b/one.rs\n/a/b/two.rs\n/a/c.toml\n\n";
+        let groups = group_paths(text);
+        assert_eq!(groups.len(), 2);
+        // most-files-first: /a/b/ (2) before /a/ (1)
+        assert_eq!(groups[0].count, 2);
+        assert_eq!(groups[0].path, "/a/b/");
+        assert_eq!(groups[1].count, 1);
+        assert_eq!(groups[1].path, "/a/");
+    }
+
+    #[test]
+    fn parse_memories_accepts_array_and_wrapped() {
+        let arr = r#"[{"name":"m1","kind":"reflective"},{"slug":"m2"}]"#;
+        let m = parse_memories(arr);
+        assert_eq!(m.len(), 2);
+        assert_eq!(m[0].name, "m1");
+        assert_eq!(m[0].kind, "reflective");
+        assert_eq!(m[1].name, "m2");
+        assert_eq!(m[1].kind, "memory"); // default kind
+
+        let wrapped = r#"{"memories":[{"name":"only","type":"semantic"}]}"#;
+        let m = parse_memories(wrapped);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].kind, "semantic");
     }
 }

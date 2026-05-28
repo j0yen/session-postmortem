@@ -1,0 +1,144 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/j0yen/session-postmortem/schemas/brief.schema.json",
+  "title": "session-postmortem brief",
+  "description": "The single JSON object emitted by `session-postmortem --format json <id>`. Each per-signal section is one of: null (the signal was excluded via --include/--exclude), the string \"(no data)\" (requested but empty), or its typed payload (present).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "session_id",
+    "intent",
+    "start",
+    "end",
+    "duration",
+    "exit",
+    "counters",
+    "snapshots",
+    "files",
+    "memories",
+    "execve",
+    "connects",
+    "notable"
+  ],
+  "properties": {
+    "session_id": { "type": "string" },
+    "intent": { "type": ["string", "null"] },
+    "start": { "type": ["integer", "null"] },
+    "end": { "type": ["integer", "null"] },
+    "duration": { "type": ["string", "null"] },
+    "exit": { "type": "string" },
+    "counters": {
+      "oneOf": [
+        { "type": "null" },
+        { "type": "string", "const": "(no data)" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["syscalls", "write_bytes", "unlink", "fork"],
+          "properties": {
+            "syscalls": { "type": "integer", "minimum": 0 },
+            "write_bytes": { "type": "integer", "minimum": 0 },
+            "unlink": { "type": "integer", "minimum": 0 },
+            "fork": { "type": "integer", "minimum": 0 }
+          }
+        }
+      ]
+    },
+    "snapshots": {
+      "oneOf": [
+        { "type": "null" },
+        { "type": "string", "const": "(no data)" },
+        {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "at", "tokens", "note"],
+            "properties": {
+              "id": { "type": "string" },
+              "at": { "type": ["integer", "null"] },
+              "tokens": { "type": ["integer", "null"], "minimum": 0 },
+              "note": { "type": "string" }
+            }
+          }
+        }
+      ]
+    },
+    "files": {
+      "oneOf": [
+        { "type": "null" },
+        { "type": "string", "const": "(no data)" },
+        {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["count", "path"],
+            "properties": {
+              "count": { "type": "integer", "minimum": 0 },
+              "path": { "type": "string" }
+            }
+          }
+        }
+      ]
+    },
+    "memories": {
+      "oneOf": [
+        { "type": "null" },
+        { "type": "string", "const": "(no data)" },
+        {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "kind"],
+            "properties": {
+              "name": { "type": "string" },
+              "kind": { "type": "string" }
+            }
+          }
+        }
+      ]
+    },
+    "execve": {
+      "oneOf": [
+        { "type": "null" },
+        { "type": "string", "const": "(no data)" },
+        {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["program", "count"],
+            "properties": {
+              "program": { "type": "string" },
+              "count": { "type": "integer", "minimum": 0 }
+            }
+          }
+        }
+      ]
+    },
+    "connects": {
+      "oneOf": [
+        { "type": "null" },
+        { "type": "string", "const": "(no data)" },
+        {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["host", "connects"],
+            "properties": {
+              "host": { "type": "string" },
+              "connects": { "type": "integer", "minimum": 0 }
+            }
+          }
+        }
+      ]
+    },
+    "notable": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  }
+}

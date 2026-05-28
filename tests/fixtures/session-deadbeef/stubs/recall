@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Fixture stub for `recall`. Ignores arguments; emits a canned
+# `list --format json` array for session deadbeef.
+cat <<'JSON'
+[
+  {"name": "self_recall_daemon_iter2", "kind": "reflective"},
+  {"name": "project_recall_daemon_v050_uds", "kind": "semantic"}
+]
+JSON

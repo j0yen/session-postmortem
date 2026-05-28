@@ -69,11 +69,7 @@ fn main() -> ExitCode {
         }
     };
 
-    let opts = CollectOptions {
-        memlog_dir: ctx.memlog_dir,
-        include: cli.include,
-        exclude: cli.exclude,
-    };
+    let opts = CollectOptions::from_env(ctx.memlog_dir, cli.include, cli.exclude, cli.ctrace_dir);
     let brief = collect(&canonical, &opts);
 
     let rendered = match cli.format {

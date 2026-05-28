@@ -1,0 +1,6 @@
+{"type":"execve","comm":"cargo"}
+{"type":"execve","comm":"rustc"}
+{"type":"execve","comm":"rustc"}
+{"type":"connect","host":"api.github.com"}
+{"type":"connect","host":"api.github.com"}
+{"type":"connect","host":"crates.io"}

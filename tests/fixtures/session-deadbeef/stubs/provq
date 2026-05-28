@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Fixture stub for `provq`. Ignores arguments; emits a canned `--format paths`
+# listing for session deadbeef so AC2's golden brief is deterministic.
+cat <<'PATHS'
+/home/jsy/wintermute/recall/src/braid.rs
+/home/jsy/wintermute/recall/src/store.rs
+/home/jsy/wintermute/recall/Cargo.toml
+PATHS
