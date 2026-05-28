@@ -18,6 +18,7 @@
     clippy::panic,
     clippy::indexing_slicing,
     clippy::missing_panics_doc,
+    clippy::missing_const_for_fn,
     clippy::too_many_lines
 )]
 
@@ -234,4 +235,38 @@ fn ac8_exclude_drops_sections() {
     assert!(!text.contains("## Pre-compaction snapshots"), "memlog not excluded");
     assert!(!text.contains("## Execve top"), "ctrace execve not excluded");
     assert!(!text.contains("## Outbound"), "ctrace outbound not excluded");
+}
+
+// ---- AC9 --------------------------------------------------------------------
+
+/// AC9 (real session end-to-end) gates on the upstream `continuity` fleet
+/// shipping (agentns-claude, provq, memlog-witness, recall-session-stamp). It is
+/// a post-boot live checkpoint, not a fixture test, so it is `#[ignore]`d here
+/// until the live substrate exists. Run with `cargo test -- --ignored ac9` on a
+/// booted wintermute kernel once those PRDs land.
+#[test]
+#[ignore = "AC9 is a live end-to-end check; gates on upstream continuity fleet (agentns/provq/memlog-witness/recall-session-stamp)"]
+fn ac9_real_session_end_to_end() {
+    // Intentionally empty: the live harness is the user's post-boot step.
+    // Keeping the test compiled (not deleted) documents the deferred AC and
+    // gives a stable name to invoke once the substrate ships.
+}
+
+// ---- AC10 -------------------------------------------------------------------
+
+/// AC10 — README documents the subcommands with examples; CHANGELOG has a
+/// v0.1.0 entry. Verified by file presence + a content spot-check rather than
+/// by behavior.
+#[test]
+fn ac10_readme_and_changelog_present() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+
+    let readme = std::fs::read_to_string(root.join("README.md")).expect("README.md present");
+    assert!(readme.contains("--format"), "README missing --format docs");
+    assert!(readme.contains("session-postmortem latest"), "README missing usage example");
+    assert!(readme.contains("## Install"), "README missing Install section");
+
+    let changelog =
+        std::fs::read_to_string(root.join("CHANGELOG.md")).expect("CHANGELOG.md present");
+    assert!(changelog.contains("v0.1.0"), "CHANGELOG missing v0.1.0 entry");
 }
