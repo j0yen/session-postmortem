@@ -55,6 +55,8 @@ panic = "abort"
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 thiserror = "1"
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 proptest = "1"

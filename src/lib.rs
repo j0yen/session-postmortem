@@ -3,4 +3,7 @@
 
 #![cfg_attr(not(test), forbid(unsafe_code))]
 
+pub mod collect;
+pub mod join;
+pub mod render;
 pub mod resolve;

@@ -205,7 +205,7 @@ mod tests {
         p
     }
 
-    fn ctx(root: PathBuf) -> ResolveContext {
+    const fn ctx(root: PathBuf) -> ResolveContext {
         ResolveContext {
             memlog_dir: root,
             current_id: None,
